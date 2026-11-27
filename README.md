@@ -14,7 +14,9 @@
 
 ## Popis funkce
 
-1. Zmáčknutím tlačítka přepínáme stav svítí/nesvítí
+1. Používáme metodu vzorkování
+2. při každém cyklu program zkontroluje zda je tlačítko zmáčklé nebo ne
+3. když jdeme ze stavu nezmáčklé tlačítko na zmáčklé tlačítko (reakce na náběžnou hranu) změní se stav LED
 
 
 ## ToDo
