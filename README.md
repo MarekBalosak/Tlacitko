@@ -1,11 +1,11 @@
-# 23.10.2026
+# Ovládání LED tlačítkem
 
 ## Účel/Zadání/Funkce
 
-* parní mlátička s elektronickým vstřikováním
-    * pára
-    * píst
-    * mikroprocesor
+* Tlačíkto reagujicí na hranu
+    * při zmáčkntí tlačítka se přepína LED
+    * reaguje na hranu, při držení tlačítka nebliká
+
 
 
 ## Schéma zapojení
@@ -14,20 +14,15 @@
 
 ## Popis funkce
 
-1. ono se to
-2. samo se to
+1. Zmáčknutím tlačítka přepínáme stav svítí/nesvítí
+
 
 ## ToDo
 
-* ještě chybí tamto
 
 ## Zhodnocení
 
-Na tomto projektu jsem se naučíl jedno a druhé a došlo mi jak funguje třetí.
-Zlepšil jsem se v tamtom.
+Na tomto projektu jsem se naučíl jak funguje funkce PUSH a jak funguje pullup resistor.
+Zlepšil jsem se v psaní cčkovského kódu a práci s daughterboardem.
 
-Svou práci bych ohodnotil chvalitebně, protože jsem nepracoval úplně samostatně,
-ale vše jsem implementoval a prozkoumal.
-
-Svou práci bych ohodnotil výborně. Nepracoval jsem sice samostatně,
-ale nakonec jsem hotový projekt smazal a vytvořil ho celý znovu sám.
+Svou práci bych ohodnotil výborně, protože jsem pracoval úplně samostatně.
