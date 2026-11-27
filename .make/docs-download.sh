@@ -24,28 +24,57 @@ case "$DEVICE" in
         ;;
 esac
 
-download() {
-    local url="$1"
-    local out="$2"
-    if [ -f "$out" ]; then
-        echo "Already exists: $out"
-    else
-        echo "Downloading: $out"
-        curl -L --fail --http1.1 --progress-bar -o "$out" "$url" || { rm -f "$out"; exit 1; }
-    fi
-}
-
-print_url() {
-    local url="$1"
-    local out="$2"
-    if [ -f "docs/$out" ]; then
-        echo "Already exists: docs/$out"
-    else
-        echo "Save as docs/$out:"
-        echo "  $url"
-    fi
-}
+if [ -t 1 ]; then
+    B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
+else
+    B=""; G=""; Y=""; C=""; N=""
+fi
 
 mkdir -p docs
-print_url "$RM_URL" "RM0016-STM8S-reference-manual.pdf"
-print_url "${DS_BASE}/${DS}.pdf" "${DS}-datasheet.pdf"
+
+# dvojice "soubor|URL"
+DOCS=(
+    "RM0016-STM8S-reference-manual.pdf|$RM_URL"
+    "${DS}-datasheet.pdf|${DS_BASE}/${DS}.pdf"
+)
+
+MIN_SIZE=50000  # menší soubor je chybová stránka nebo zástupný prázdný soubor
+
+# platné PDF: dost velké a začíná "%PDF"
+is_ok() {
+    [ -s "$1" ] && [ "$(stat -c %s "$1")" -ge "$MIN_SIZE" ] && [ "$(head -c 4 "$1")" = "%PDF" ]
+}
+
+missing=()
+for d in "${DOCS[@]}"; do
+    f="docs/${d%%|*}"
+    if is_ok "$f"; then
+        echo "${G}✔${N} $f ($(du -h "$f" | cut -f1))"
+    else
+        missing+=("$d")
+        # prázdný zástupný soubor; neúplný nebo vadný soubor se přepíše také
+        : > "$f"
+    fi
+done
+
+[ ${#missing[@]} -eq 0 ] && exit 0
+
+echo
+echo "${Y}${B}The documentation must be downloaded manually.${N}"
+echo "ST blocks downloads by script (bot protection),"
+echo "so nothing is downloaded automatically. The ${B}docs/${N} folder contains empty"
+echo "placeholder files. Steps:"
+echo
+echo "  1. Open the link in a browser (in the terminal Ctrl+click the URL)."
+echo "  2. If ST shows a consent or verification prompt, confirm it."
+echo "  3. Save the PDF over the placeholder file ${B}$PWD/docs/…${N} and confirm the overwrite."
+echo "  4. Run ${B}make docs-download${N} again, it checks that the files are downloaded."
+echo
+n=0
+for d in "${missing[@]}"; do
+    n=$((n + 1))
+    echo "${B}File $n of ${#missing[@]}:${N} ${C}docs/${d%%|*}${N}"
+    echo "  ${d#*|}"
+    echo
+done
+exit 1

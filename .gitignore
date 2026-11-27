@@ -8,3 +8,6 @@ CLAUDE.md
 .debug-session
 .make/cgdb/*
 !.make/cgdb/cgdbrc
+.cache
+.make/vscode/*.vsix
+compile_commands.json

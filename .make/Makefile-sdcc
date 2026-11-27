@@ -1,8 +1,10 @@
 SHELL := /bin/bash
 #MAKEFLAGS := --jobs=1
-MAKEFLAGS := --jobs=$(shell nproc --ignore 1)
+# počet jader: nproc (Linux), sysctl (macOS nemá nproc), getconf
+NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+MAKEFLAGS := --jobs=$(shell n=$(NPROC); if [ "$$n" -gt 1 ]; then echo $$((n-1)); else echo 1; fi)
 MAKEFLAGS += --output-sync=target
-MAKEFLAGS += --load-average=$(shell nproc)
+MAKEFLAGS += --load-average=$(NPROC)
 ######################################################
 #         Makefile pro čísté SDCC
 ######################################################
@@ -14,7 +16,20 @@ MAKEFLAGS += --load-average=$(shell nproc)
 #DEVICE_FLASH=stm8s105c6
 DEVICE_FLASH=stm8s208rb
 
-F_CPU=16000000
+# Frekvence CPU v Hz. Výchozí: interní oscilátor HSI (HSI_VALUE z SPL) / HSI_DIV.
+# HSI_DIV musí odpovídat CLK_HSIPrescalerConfig() v init() (po resetu čipu je 8!).
+# Při použití vnějšího krystalu přepiš F_CPU ručně (např. F_CPU=8000000).
+HSI_DIV=1
+HSI_VALUE:=$(shell grep 'define[[:space:]]*HSI_VALUE' ../SPLSPL/inc/stm8s.h 2>/dev/null | grep -o '[0-9]\{4,\}' | head -1)
+ifeq ($(HSI_VALUE),)
+  HSI_VALUE=16000000
+endif
+# F_CPU se spočítá jednou (:=). Rekurzivní ?= by spustilo shell při každém použití,
+# tedy při každém překladu zvlášť (na Windows je start procesu drahý).
+ifeq ($(origin F_CPU),undefined)
+F_CPU := $(shell echo $$(( $(HSI_VALUE) / $(HSI_DIV) )))
+endif
+#F_CPU=8000000
 
 ##############################################################################
 ##############################################################################
@@ -69,17 +84,16 @@ endif
 
 
 #DEVICE=STM8S103
-DEVICE=$(shell bash .make/device $(DEVICE_FLASH))
+# :=, ne =. S rekurzivním = se bash spouští při každém použití $(DEVICE) (42x při načtení
+# Makefile), což je na Windows několik sekund.
+DEVICE:=$(shell bash .make/device $(DEVICE_FLASH))
 DEVICE_FLASH_STVP=$(shell bash .make/device_stvp $(DEVICE_FLASH))
 
 MKDIR = mkdir
 CP = cp
 
-ifeq ($(findstring 2019, $(shell openocd --version 2>&1)), 2019)
-    interface = interface/stlink.cfg
-else
-    interface = interface/stlink-dap.cfg
-endif
+# openocd --version se zeptá až při použití (flash, debug), ne při každém make
+interface = $(if $(findstring 2019,$(shell openocd --version 2>&1)),interface/stlink.cfg,interface/stlink-dap.cfg)
 ifeq ($(findstring 003, $(DEVICE)), 003)
 	target = target/stm8s003.cfg
 else ifeq ($(findstring 103, $(DEVICE)), 103)
@@ -92,7 +106,7 @@ endif
 OPENOCD = openocd -f .make/stm8s-flash.cfg -f $(interface) -f $(target)
 
 # běží make debug? (PID gdb v .debug-session a proces žije)
-DEBUG_PID := $(shell p=$$(cat .debug-session 2>/dev/null) && kill -0 $$p 2>/dev/null && echo $$p)
+DEBUG_PID := $(if $(wildcard .debug-session),$(shell p=$$(cat .debug-session 2>/dev/null) && kill -0 $$p 2>/dev/null && echo $$p))
 
 
 ifeq ($(OS),Windows_NT)
@@ -105,13 +119,8 @@ else
     uname_S := $(shell uname -s)
 
 	LN = ln -sf
-	PYTHON = python3
-endif
-
-ifeq ($(uname_S),Darwin)
-    TAR_TRANSFORM = -s '%spl-main/%%'
-else
-    TAR_TRANSFORM = --transform='s%spl-main/%%'
+	# první dostupný z python3 a python (macOS má jen python3, na Linuxu bývají oba)
+	PYTHON := $(or $(firstword $(foreach p,python3 python,$(if $(shell command -v $(p) 2>/dev/null),$(p)))),python3)
 endif
 
 # trap handling requires SDCC >=v3.4.3
@@ -250,9 +259,12 @@ endif
 
 ifeq ($(wildcard $(SPLLIB_ELF)),)
 $(SPLLIB_ELF): $(SPL_OBJECTS_ELF) | $(OUTPUT_SPL_DIR_ELF)
-	@echo $(SPL_OBJECTS) > objects.list
+	@rm -f objects.list
+	@for prefix in $(SPL_SOURCE_PREFIX); do \
+         ls $(OUTPUT_SPL_DIR_ELF)/$$prefix*.rel >> objects.list; \
+    done;
 	$(AR) -rc $(SPLLIB_ELF) @objects.list
-	@rm objects.list
+	@rm -f objects.list
 endif
 
 
@@ -295,12 +307,17 @@ cleanall: clean-spl-lib clean
 
 .PHONY: flash flash-elf flash-ihex stm8flash rebuild reflash
 
+# Windows: STVP, když je nainstalované, jinak OpenOCD (jako na Linuxu a macOS)
 # za běhu make debug jen přeloží ELF, do čipu ho nahraje debugger (ST-Link drží on)
 flash: $(if $(DEBUG_PID),elf,$(TARGET))
-ifeq ($(OS),Windows_NT)
-	+$(STVP) -BoardName=ST-LINK -Device=$(DEVICE_FLASH_STVP) -Port=USB -ProgMode=SWIM -no_loop -no_log -FileProg=$(TARGET)
-else ifneq ($(DEBUG_PID),)
-	@printf "\033[1;33m*** Běží make debug – nový program do čipu nahraje debugger.\033[0m\n"
+ifneq ($(DEBUG_PID),)
+	@printf "\033[1;33m*** make debug is running – the debugger flashes the new program to the chip.\033[0m\n"
+else ifeq ($(OS),Windows_NT)
+	+if [ -f $(STVP) ]; then \
+		$(STVP) -BoardName=ST-LINK -Device=$(DEVICE_FLASH_STVP) -Port=USB -ProgMode=SWIM -no_loop -no_log -FileProg=$(TARGET); \
+	else \
+		$(OPENOCD) -c "init" -c "program_device $(TARGET) 0"; \
+	fi
 else
 	+$(OPENOCD) -c "init" -c "program_device $(TARGET) 0"
 endif
@@ -346,16 +363,26 @@ $(SFR_ELF): $(SPL_INC_DIR)/stm8s.h .make/sfr_gen.py Makefile | $(OUTPUT_DIR_ELF)
 GDB_ENV = STM8_OPENOCD='$(OPENOCD)' STM8_OPENOCD_LOG=$(OUTPUT_DIR_ELF)/openocd.log \
 	STM8_SFR=$(SFR_ELF)
 
+# Windows, Git Bash (mintty): nativní stm8-gdb dostane místo terminálu rouru a TUI hlásí
+# "Cannot enable the TUI when output is not a terminal". winpty (je v Git for Windows) mu
+# terminál dodá; pozná se podle /dev/pty*. V PowerShellu, cmd a Windows Terminalu (/dev/cons*)
+# a na Linuxu a macOS se nic nepřidává.
+ifeq ($(OS),Windows_NT)
+  WINPTY = $$(case "$$(tty 2>/dev/null)" in /dev/pty*) command -v winpty;; esac)
+else
+  WINPTY =
+endif
+
 # ladění jedním příkazem: přeloží, nahraje, zastaví na main(); bez cgdb gdb TUI
 debug cgdb: $(TARGET_ELF) $(SFR_ELF)
 ifneq ($(shell command -v cgdb),)
 	+$(GDB_ENV) STM8_UI=cgdb CGDB_DIR=.make/cgdb cgdb -d stm8-gdb -- -q -x .make/gdbinit $(TARGET_ELF)
 else
-	+$(GDB_ENV) STM8_UI=tui stm8-gdb -q --tui -x .make/gdbinit -ex 'focus cmd' $(TARGET_ELF)
+	+$(GDB_ENV) STM8_UI=tui $(WINPTY) stm8-gdb -q --tui -x .make/gdbinit -ex 'focus cmd' $(TARGET_ELF)
 endif
 
 gdb: $(TARGET_ELF) $(SFR_ELF)
-	+$(GDB_ENV) STM8_UI=tui stm8-gdb -q --tui -x .make/gdbinit -ex 'focus cmd' $(TARGET_ELF)
+	+$(GDB_ENV) STM8_UI=tui $(WINPTY) stm8-gdb -q --tui -x .make/gdbinit -ex 'focus cmd' $(TARGET_ELF)
 
 # sériový terminál na prvním USB-serial portu; rychlost se zjistí z projektu
 # (UARTx_Init nebo zápis do BRR registrů), ručně: make miniterm BAUD=9600
@@ -371,16 +398,24 @@ baudrate:
 	@$(BAUDRATE_DETECT)
 
 switch-device: clean
-	+bash .make/switch_device.sh
+	+PYTHON=$(PYTHON) bash .make/switch_device.sh $(CHIP)
 
-../SPL.tgz:
-	curl https://gitlab.com/spseol/mit-no/spl/-/archive/main/spl-main.tar.gz --output ../SPL.tgz
-../SPL: | ../SPL.tgz
-	tar -C .. $(TAR_TRANSFORM) -xzf ../SPL.tgz spl-main/SPL/
-	@printf "***********************************************************\n*  SPL byla rozbalena. Možná je třeba znovu spusti make   *\n***********************************************************\n"
-../SPLSPL: | ../SPL.tgz
-	tar -C .. $(TAR_TRANSFORM) -xzf ../SPL.tgz spl-main/SPLSPL/
-	@printf "***********************************************************\n*  SPL byla rozbalena. Možná je třeba znovu spusti make   *\n***********************************************************\n"
+SPL_GIT ?= https://gitlab.com/spseol/mit-no/spl.git
+# git clone: anonymní Git přes HTTPS GitLab nepočítá do limitu 60 požadavků/h na IP (curl archivu ano).
+# Receptem chybějící složku doplní obě (SPL i SPLSPL); druhé pravidlo pak nemá co dělat.
+define spl_fetch
+	@if [ ! -d $@ ]; then \
+		rm -rf ../.spl-clone && \
+		git clone --depth 1 --quiet $(SPL_GIT) ../.spl-clone && \
+		for d in SPL SPLSPL; do [ -d ../$$d ] || mv ../.spl-clone/$$d ..; done && \
+		rm -rf ../.spl-clone && \
+		printf "***********************************************************\n*  SPL was downloaded. You may need to run make again.    *\n***********************************************************\n"; \
+	fi
+endef
+../SPL:
+	$(spl_fetch)
+../SPLSPL: | ../SPL
+	$(spl_fetch)
 $(SPL_SRC_DIR): | ../SPL ../SPLSPL
 
 .PHONY: spl spl-renew tree lib
@@ -399,3 +434,6 @@ docs-download:
 
 lib:
 	@bash .make/lib-mv.sh
+
+# VS Code extension: dap-info, debug-files (see .make/vscode/)
+-include .make/vscode.mk

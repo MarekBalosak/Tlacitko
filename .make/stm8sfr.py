@@ -25,6 +25,12 @@ READ_SIDE_EFFECT = {
     "AWU": {"CSR"},  # AWUF
 }
 
+# stm8s.h has no per-bit macros for the GPIO registers, so their pins are made up: PIN7 … PIN0.
+GPIO_PIN_REGS = {"ODR", "IDR", "DDR", "CR1", "CR2"}
+GPIO_PINS = [(f"PIN{n}", 1 << n, f"pin {n}") for n in range(7, -1, -1)]
+# registers the program cannot write
+READ_ONLY = {"GPIO": {"IDR"}}
+
 
 class Reg:
     def __init__(self, periph, name, addr, bits, reset, desc):
@@ -35,6 +41,7 @@ class Reg:
         self.reset = reset
         self.desc = desc
         self.side_effect = name in READ_SIDE_EFFECT.get(periph.prefix, ())
+        self.read_only = name in READ_ONLY.get(periph.prefix, ())
 
 
 class Periph:
@@ -85,9 +92,12 @@ def load_sfr():
     try:
         with open(os.path.splitext(path)[0] + ".json") as f:
             info = json.load(f)
-        gdb.execute(f'add-symbol-file "{path}"', to_string=True)
+        # Windows: gdb bere v uvozovkách zpětné lomítko jako únikový znak (C:\Users → C:Users),
+        # rozšíření dává absolutní cestu s \, proto /
+        gdb_path = path.replace("\\", "/") if os.name == "nt" else path
+        gdb.execute(f'add-symbol-file "{gdb_path}"', to_string=True)
     except (OSError, ValueError, gdb.error):
-        warn("Registry periferií nejsou k dispozici (chybí sfr.elf). Spusť ladění přes make debug.")
+        warn("Peripheral registers are not available (sfr.elf is missing). Start debugging with make debug.")
         return
 
     macros, comments = info["macros"], info["comments"]
@@ -115,6 +125,8 @@ def load_sfr():
             key = (prefix, field.name)
             # obecné masky pro číslované registry: TIM1_CCMR_OCM pro CCMR1…4
             regbits = bits.get(key) or bits.get((prefix, re.sub(r"\d+$", "", field.name)), [])
+            if not regbits and prefix == "GPIO" and field.name in GPIO_PIN_REGS:
+                regbits = GPIO_PINS
             reg = Reg(periph, field.name, addr, regbits, resets.get(key), desc.get(field.name, ""))
             periph.regs.append(reg)
             sfr["regs"][addr] = reg
@@ -246,7 +258,7 @@ def find(token):
     name, _, regname = re.sub(r"->", ".", token.upper()).partition(".")
     periph = sfr["periphs"].get(name)
     if periph is None:
-        raise gdb.GdbError(f"Periferie {name} neexistuje. Seznam: sfr")
+        raise gdb.GdbError(f"Peripheral {name} does not exist. List: sfr")
     if not regname:
         return periph, None
     for reg in periph.regs:
@@ -254,17 +266,17 @@ def find(token):
             return periph, reg
     for field, _ in periph.other:
         if field.upper() == regname:
-            raise gdb.GdbError(f"{name}.{field} není jeden registr, použij: p/x {name}.{field}")
-    raise gdb.GdbError(f"{name} nemá registr {regname}: " + " ".join(r.name for r in periph.regs))
+            raise gdb.GdbError(f"{name}.{field} is not a single register, use: p/x {name}.{field}")
+    raise gdb.GdbError(f"{name} has no register {regname}: " + " ".join(r.name for r in periph.regs))
 
 
 def show_list():
     periphs = sorted(sfr["periphs"].values(), key=lambda p: p.base)
-    say("Periferie čipu:", "1;36")
+    say("Chip peripherals:", "1;36")
     cells = [f"{paint(f'{p.name:<6}', NAME_COLOR)} 0x{p.base:04x}" for p in periphs]
     for i in range(0, len(cells), 5):
         gdb.write("  " + "   ".join(cells[i:i + 5]) + "\n")
-    gdb.write("sfr TIM4 = registry, sfr TIM4.CR1 = bity, help sfr = víc\n")
+    gdb.write("sfr TIM4 = registers, sfr TIM4.CR1 = bits, help sfr = more\n")
 
 
 def show_periph(periph):
@@ -274,7 +286,7 @@ def show_periph(periph):
     for reg in periph.regs:
         line = f"  {paint(f'{reg.name:<6}', NAME_COLOR)} 0x{reg.addr:04x}  "
         if reg.addr not in values:
-            line += paint(f"nečteno, čtení maže příznaky; přečti: sfr {periph.name}.{reg.name}", "2")
+            line += paint(f"not read, reading clears flags; read it with: sfr {periph.name}.{reg.name}", "2")
             high = None
         else:
             value = values[reg.addr]
@@ -309,22 +321,22 @@ def show_reg(periph, reg):
         text = paint(f"{name:<8} {cur}", CHANGE_COLOR if changed else "")
         gdb.write(f"  {pos:<5} {text}  {comment}\n")
     if reg.side_effect:
-        say(f"  Čtení {periph.name}->{reg.name} smazalo příznaky (viz datasheet).", "2")
+        say(f"  Reading {periph.name}->{reg.name} cleared flags (see the datasheet).", "2")
 
 
 class SfrCommand(gdb.Command):
-    """Registry periferií (SFR) se jmény ze stm8s.h.
-Použití: sfr                  seznam periferií
-         sfr TIM4 [GPIOB …]   registry periferie a nastavené bity
-         sfr TIM4.CR1         jeden registr bit po bitu s popisem
-Změny od minulého zastavení jsou žlutě, vynulovaný bit jako -UIF.
-Tabulátor doplňuje periferie i registry (sfr TIM4.<Tab>).
+    """Peripheral registers (SFR) with the names from stm8s.h.
+Usage: sfr                  list of peripherals
+       sfr TIM4 [GPIOB …]   registers of a peripheral and the bits set
+       sfr TIM4.CR1         one register bit by bit, with descriptions
+Changes since the last stop are yellow, a cleared bit is shown as -UIF.
+Tab completes peripherals and registers (sfr TIM4.<Tab>).
 
-Registry jdou psát i jako v C, s maskami ze stm8s.h:
-  p TIM4->CR1           display GPIOB->ODR      p GPIOB (celá periferie)
+Registers can be written as in C, with the masks from stm8s.h:
+  p TIM4->CR1           display GPIOB->ODR      p GPIOB (whole peripheral)
   set var GPIOD->ODR |= 0x10      p/t SPI->CR2 & SPI_CR2_SSM
-display/x a p/x rozpis bitů a zvýraznění vynechají, display GPIOB->ODR ne.
-Pozor: p UART1 i display UART1 přečtou UART1->DR, a tím smažou RXNE."""
+display/x and p/x omit the bit breakdown and highlighting, display GPIOB->ODR does not.
+Beware: p UART1 and display UART1 both read UART1->DR, which clears RXNE."""
 
     def __init__(self):
         super().__init__("sfr", gdb.COMMAND_DATA)
@@ -332,14 +344,14 @@ Pozor: p UART1 i display UART1 přečtou UART1->DR, a tím smažou RXNE."""
     def invoke(self, arg, from_tty):
         self.dont_repeat()
         if not sfr["periphs"]:
-            raise gdb.GdbError("Registry periferií nejsou načtené. Spusť ladění přes make debug.")
+            raise gdb.GdbError("Peripheral registers are not loaded. Start debugging with make debug.")
         tokens = arg.split()
         if not tokens:
             show_list()
             return
         targets = [find(token) for token in tokens]
         if target_running():
-            raise gdb.GdbError("Program běží, zastav ho (Ctrl-C).")
+            raise gdb.GdbError("Program is running, stop it (Ctrl-C).")
         try:
             for periph, reg in targets:
                 if reg is None:
@@ -347,7 +359,7 @@ Pozor: p UART1 i display UART1 přečtou UART1->DR, a tím smažou RXNE."""
                 else:
                     show_reg(periph, reg)
         except gdb.MemoryError as e:
-            raise gdb.GdbError(f"Z čipu nejde číst: {e}")
+            raise gdb.GdbError(f"Cannot read from the chip: {e}")
 
     def complete(self, text, word):
         token = "" if not text or text[-1].isspace() else text.split()[-1]
@@ -361,7 +373,137 @@ Pozor: p UART1 i display UART1 přečtou UART1->DR, a tím smažou RXNE."""
         return [n for n in names if n.startswith(regname.upper())]
 
 
+# ---------------------------------------------------------------------------
+# příkazy pro rozšíření VS Code: sfr-json, sfr-set
+# ---------------------------------------------------------------------------
+
+
+def reg_json(reg, value, prev):
+    return {
+        "name": reg.name,
+        "addr": reg.addr,
+        "reset": reg.reset,
+        "desc": reg.desc,
+        "sideEffect": reg.side_effect,
+        "readOnly": reg.read_only,
+        "value": value,
+        "prev": prev,
+        "bits": [{"name": n, "mask": m, "desc": c} for n, m, c in reg.bits],
+    }
+
+
+def sfr_json(tokens):
+    """All peripherals as JSON; values only for what TOKENS name."""
+    if not sfr["periphs"]:
+        raise gdb.GdbError("Peripheral registers are not loaded. Start debugging with make debug.")
+    targets = [find(token) for token in tokens]
+    running = target_running()
+    if targets and running:
+        raise gdb.GdbError("Program is running, pause it first.")
+    reads = []
+    for periph, reg in targets:
+        reads += [r for r in periph.regs if not r.side_effect] if reg is None else [reg]
+    try:
+        values = read_regs(reads)
+    except gdb.MemoryError as e:
+        raise gdb.GdbError(f"Cannot read from the chip: {e}")
+    periphs = []
+    for periph in sorted(sfr["periphs"].values(), key=lambda p: p.base):
+        regs = []
+        for reg in periph.regs:
+            value = values.get(reg.addr)
+            regs.append(reg_json(reg, value, None if value is None else track(reg.addr, value)))
+        other = [{"name": name, "addr": addr} for name, addr in periph.other]
+        periphs.append({"name": periph.name, "base": periph.base, "regs": regs, "other": other})
+    return json.dumps({"running": running, "periphs": periphs}, separators=(",", ":"))
+
+
+class SfrJsonCommand(gdb.Command):
+    """Peripheral registers as one line of JSON (for the VS Code extension).
+Usage: sfr-json                 all peripherals and bits, no values (needs no chip)
+       sfr-json TIM4 [GPIOB …]  plus values; registers whose read clears flags are skipped
+       sfr-json UART1.DR        reads exactly that register"""
+
+    def __init__(self):
+        super().__init__("sfr-json", gdb.COMMAND_DATA)
+
+    def invoke(self, arg, from_tty):
+        self.dont_repeat()
+        gdb.write(sfr_json(arg.split()) + "\n")
+
+
+def merge_field(old, mask, value):
+    """OLD with the bits under MASK replaced by VALUE (counted from the lowest bit of the field)."""
+    low = (mask & -mask).bit_length() - 1
+    return (old & ~mask & 0xFF) | (value << low & mask)
+
+
+def parse_target(token):
+    """TIM4.CR1 or TIM4.CR1.CEN → (Periph, Reg, (name, mask, comment) or None)."""
+    name, _, rest = re.sub(r"->", ".", token.upper()).partition(".")
+    regname, _, bitname = rest.partition(".")
+    periph, reg = find(f"{name}.{regname}")
+    if reg is None:
+        raise gdb.GdbError(f"Use PERIPH.REG[.FIELD], got {token}")
+    if not bitname:
+        return periph, reg, None
+    for bit in reg.bits:
+        if bit[0] == bitname:
+            return periph, reg, bit
+    raise gdb.GdbError(f"{periph.name}.{reg.name} has no field {bitname}: " + " ".join(b[0] for b in reg.bits))
+
+
+class SfrSetCommand(gdb.Command):
+    """Write a peripheral register or one of its fields (the other bits stay).
+Usage: sfr-set TIM4.CR1 0x21     whole register
+       sfr-set TIM4.CR1.CEN 1    one field
+Prints the value written to the register."""
+
+    def __init__(self):
+        super().__init__("sfr-set", gdb.COMMAND_DATA)
+
+    def invoke(self, arg, from_tty):
+        self.dont_repeat()
+        tokens = arg.split()
+        if len(tokens) != 2:
+            raise gdb.GdbError("Usage: sfr-set PERIPH.REG[.FIELD] VALUE")
+        periph, reg, bit = parse_target(tokens[0])
+        where = f"{periph.name}.{reg.name}"
+        if reg.read_only:
+            raise gdb.GdbError(f"{where} is read-only")
+        if bit is not None and reg.side_effect:  # a field write reads the register first
+            raise gdb.GdbError(
+                f"{where} cannot be changed field by field: reading it clears flags. "
+                f"Write the whole register: sfr-set {where} VALUE"
+            )
+        try:
+            value = int(tokens[1], 0)
+        except ValueError:
+            raise gdb.GdbError(f"Not a number: {tokens[1]}")
+        if bit is None:
+            if not 0 <= value <= 0xFF:
+                raise gdb.GdbError(f"Value {value} does not fit register {where} (8 bits)")
+        else:
+            width = (bit[1] >> ((bit[1] & -bit[1]).bit_length() - 1)).bit_length()
+            if not 0 <= value < 1 << width:
+                raise gdb.GdbError(
+                    f"Value {value} does not fit field {where}.{bit[0]} ({width} bit{'s' * (width > 1)})"
+                )
+        if target_running():
+            raise gdb.GdbError("Program is running, pause it first.")
+        inferior = gdb.selected_inferior()
+        try:
+            if bit is not None:
+                value = merge_field(bytes(inferior.read_memory(reg.addr, 1))[0], bit[1], value)
+            inferior.write_memory(reg.addr, bytes([value]))
+        except gdb.MemoryError as e:
+            raise gdb.GdbError(f"Cannot write to the chip: {e}")
+        gdb.write(f"{value}\n")
+
+
 SfrCommand()
+SfrJsonCommand()
+SfrSetCommand()
 gdb.pretty_printers.insert(0, sfr_printer)
 gdb.events.cont.connect(on_cont)
 load_sfr()
